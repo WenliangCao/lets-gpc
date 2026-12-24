@@ -8,13 +8,13 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A zero-dependency Manifest V3 extension for Chrome 145+ that turns one clear privacy preference into a small, auditable browser signal: Global Privacy Control, explicit top-level site exceptions, and Chrome Topics opt-out.
+A zero-dependency Manifest V3 extension for Chrome 145+ to send Global Privacy Control (GPC), manage top-level site exceptions and check the signal on the current page.
 
 [Install Let's GPC from the Chrome Web Store](https://chromewebstore.google.com/detail/lets-gpc/ckmmgmllopcmflfebjhgnchodkdakdig). Versioned packages remain available from [GitHub Releases](https://github.com/WenliangCao/lets-gpc/releases), and the source directory can also be loaded directly for development.
 
 ## What is GPC?
 
-Global Privacy Control (GPC) is a standardized way for a person to tell websites and services: **please do not sell or share my personal information with third parties, and do not use it for cross-context targeted advertising**.
+Global Privacy Control (GPC) is a proposed standard mechanism for a person to tell websites and services: **please do not sell or share my personal information with third parties, and do not use it for cross-context targeted advertising**.
 
 The signal is deliberately simple:
 
@@ -28,42 +28,16 @@ The [W3C GPC specification](https://www.w3.org/TR/gpc/) describes this as a user
 
 GPC is not an ad blocker, cookie cleaner, consent-banner auto-clicker, or data-deletion request. It does not promise that every website will honor the preference, and it does not exercise every privacy right in every jurisdiction. It communicates intent; the recipient determines the response it is required or willing to make.
 
-## Why does a browser need an extension for this?
+## Using 0.2.0
 
-Modern pages are assembled from the site you opened plus analytics, CDNs, embedded media, payment systems, advertising technology, and other services. Asking a person to find and repeat a privacy opt-out on every site does not scale—the W3C specification calls this kind of burden “privacy labor.” A universal signal exists to make one browser-level choice reusable.
+Availability of [Chrome’s native GPC setting](https://support.google.com/chrome/answer/18797212) depends on the region and profile. The extension works independently. Exceptions affect only this extension. A browser signal remains active even when the extension is paused.
 
-The practical problem is that a user also needs a dependable control surface. A site-level toggle cannot add a browser request header to every navigation and subresource, a page script cannot control the browser's network stack, and a network-only switch does not expose the DOM value websites may inspect. Chrome's extension APIs provide the narrow bridge between these layers:
-
-1. A visible switch records the user's preference locally.
-2. Chrome's declarative network layer sends `Sec-GPC: 1` without running extension JavaScript for every request.
-3. A `document_start` MAIN-world script exposes the page-side value where the extension API permits it.
-4. Chrome's native privacy setting can disable Topics at browser level.
-5. A top-level site exception lets the user express a different preference for a whole browsing context.
-
-That is the motivation for Let's GPC: make a browser-wide privacy preference observable and controllable in one place, while keeping the implementation small enough to inspect and the behavior honest about what a Chrome extension cannot do.
-
-## Why Let's GPC?
-
-The project is intentionally focused on the signal itself. It does not build a legal-compliance database, upload browsing data, inspect full request histories, or download remote rule sets. The extension should be quiet when the browser is browsing and active only when a setting, navigation, or UI action requires it.
-
-## Features
-
-- Sets `Sec-GPC: 1` in Chrome's network stack with one dynamic DNR rule and no per-request extension JavaScript.
-- Exposes `navigator.globalPrivacyControl === true` in the MAIN world at `document_start` on supported top-level pages.
-- Provides global and current-site controls with exceptions scoped to the top-level browsing context.
-- Disables Topics through Chrome's native `privacy.websites.topicsEnabled` setting instead of inventing a `Permissions-Policy` request header.
-- Records visited top-level domains locally; resource domains are read from existing Resource Timing entries only when the popup opens.
-- Checks the current origin's `/.well-known/gpc.json` only on demand, rejects redirects, and treats it as a support declaration rather than proof of compliance.
-- Supports domain search, enable/disable, forget, clear, strictly validated import, and consistent queued export.
-- Supports English and Simplified Chinese through Chrome's native localization system. English is the default; the UI follows the browser language.
-- Supports system, dark, and light themes and skips automatic domain-history recording in incognito windows.
-- Caps local storage at 5,000 unique domains and renders at most 500 rows while still searching the complete local list.
-
-## Size and runtime model
-
-The release ZIP stays below 50 KB, enforced by the packaging script and tests.
-
-There are no npm runtime dependencies, bundlers, source maps, remote code, telemetry, ads, or remote configuration. Chrome executes the single declarative network rule itself. The event-driven service worker does not subscribe to `webRequest`, `webNavigation`, or response events; it wakes only for installation, startup, setting changes, top-level URL changes, and UI messages.
+- **Signal check.** The popup shows the configured rule and page API separately. Expand the check to compare Chrome’s isolated-world value, host access, network rule and script registration. Local checks cannot establish what a server received.
+- **Changing preferences.** Existing supported documents keep their previous preference where possible. Tabs marked ↻ can be reloaded individually or together after confirmation. Save edits first. Exceptions cover the top-level domain and its subdomains, regardless of the resource destination.
+- **Site declaration.** Opening the popup checks the current origin’s `/.well-known/gpc.json` independently of local checks. The request omits credentials, rejects redirects and has a 64 KiB limit and 2.5 second timeout. Regular tabs reuse results for 60 seconds per origin and tab. Recheck bypasses the cache. A declaration cannot verify compliance.
+- **Local history.** Visited and resource domains are separately opt-in. The popup reads existing Resource Timing entries on demand. Incognito windows skip automatic history and declaration caching. Choose manual cleanup or 7, 30 or 90 days. Cleanup runs opportunistically on startup, navigation and UI activity and preserves exceptions. Search covers all 5,000 possible entries and renders up to 500 matches.
+- **Upgrading.** Existing records and exceptions remain available. Import v1 backups from 0.1.x without enabling history. Exports use v2. [Chrome removed Topics](https://privacysandbox.google.com/private-advertising/topics), so 0.2.0 drops the `privacy` permission and no longer manages Topics on older versions either.
+- English and Simplified Chinese, system, light and dark themes. No telemetry, remote code or runtime dependencies. Packaging enforces a 50,000-byte ZIP limit.
 
 ## Install
 
@@ -74,7 +48,7 @@ For regular use, [add Let's GPC from the Chrome Web Store](https://chromewebstor
 1. Open `chrome://extensions`.
 2. Enable **Developer mode**.
 3. Select **Load unpacked**.
-4. For a source install, select this repository's `extension` directory. For a release install, extract the versioned archive (for example, `lets-gpc-v0.1.3.zip`) and select the extracted directory.
+4. For a source install, select this repository's `extension` directory. For a release install, extract the versioned archive (for example, `lets-gpc-v0.2.0.zip`) and select the extracted directory.
 
 Chrome 145 is the minimum version because site exceptions rely on `excludedTopDomains`, introduced in that version.
 
@@ -87,26 +61,18 @@ npm test
 npm run package
 ```
 
-The test suite combines pure-function and manifest checks with a real-Chrome integration test covering the network signal, page API, site exceptions, Topics controls, storage workflows, localized UI, and release-package constraints.
+The test suite combines pure-function and manifest checks with a real-Chrome integration test covering the network signal, page API, site exceptions, native GPC modes, document transitions, storage workflows, localized UI, and release-package constraints.
 
 Set `CHROME_BINARY` to use a specific Chrome/Chromium executable. Set `UI_SCREENSHOT_DIR` to save real rendered popup and options screenshots during the integration test.
 
-## Explicit limitations
+## W3C coverage and limits
 
-This extension does not claim to be a complete native browser implementation:
+Against the [W3C Working Draft](https://www.w3.org/TR/gpc/) and [editor’s draft](https://w3c.github.io/gpc/), 0.2.0 provides a boolean at `document_start` in supported top-level HTTP(S) documents. A dynamic DNR rule uses `set` for one `Sec-GPC: 1`. When disabled it adds no header and never removes a signal supplied elsewhere.
 
-- Manifest V3 cannot inject `WorkerNavigator.globalPrivacyControl` before Dedicated, Shared, or Service Workers start. Their network requests are still covered when they enter Chrome's network stack.
-- The page script is limited to supported top-level HTTP(S) documents so site-exception behavior remains coherent; subframe Navigator properties are outside the extension's guarantee.
-- When globally disabled or excluded for a top-level site, the extension does not expose the property, producing `undefined` rather than the `false` required from a complete native implementation.
-- Network-rule changes apply immediately, but an already-open document needs a reload before its page property changes. The popup reports this mismatch.
-- Chrome internal pages, the Web Store, other extension pages, narrowed site access, enterprise policy, or another extension can prevent or alter the observable result.
-- A valid `/.well-known/gpc.json` is a site's public declaration, not proof that a specific request was handled lawfully. Redirect-only declarations intentionally appear as unknown.
-
-Let's GPC expresses a technical privacy preference. It does not provide legal advice or a compliance guarantee.
-
-## Design position
-
-The project deliberately excludes state-law CSV datasets, legal-compliance scoring, full request/response logging, remote rules, and recipient-domain exceptions. Those features are not required to send GPC and would add network traffic, storage churn, permissions, or inconsistent signal semantics. The result is narrower than feature-heavy privacy dashboards but complete for its stated Chrome GPC and Topics scope.
+- Main-frame navigation uses the new preference. Tab-scoped session rules retain the earlier choice for existing subrequests. Chrome cannot switch rules atomically with document commit. Early subrequests, back-forward cache restores and traffic without a tab association can diverge.
+- Same-origin frames inherit the top value. With exceptions or pending reloads, cross-origin frames receive an asynchronous update that can arrive after their first script.
+- MV3 cannot supply `WorkerNavigator.globalPrivacyControl` before every Dedicated, Shared and Service Worker starts or reliably restart site Service Workers. These properties depend on Chrome.
+- Chrome internal pages, the Web Store, withheld permissions, non-configurable properties, policy and other extensions can affect results. Full browser-level conformance cannot be guaranteed.
 
 ## License
 
@@ -122,5 +88,3 @@ Read the public [Let's GPC Privacy Policy](https://wenliangcao.github.io/lets-gp
 - [Global Privacy Control project](https://globalprivacycontrol.org/)
 - [Chrome Declarative Net Request API](https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest)
 - [Chrome Scripting API](https://developer.chrome.com/docs/extensions/reference/api/scripting)
-- [Chrome Privacy API](https://developer.chrome.com/docs/extensions/reference/api/privacy)
-- [Chrome Permissions Policy](https://developer.chrome.com/docs/privacy-security/permissions-policy)
