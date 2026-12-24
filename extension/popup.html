@@ -13,89 +13,92 @@
         <img src="icons/icon-32.png" width="28" height="28" alt="">
         <div>
           <strong>Let's GPC</strong>
-          <span id="summary" class="muted" data-i18n="summaryLoading">Reading status…</span>
+          <span id="summary" class="muted" data-i18n="summaryLoading"></span>
         </div>
       </div>
-      <button id="theme" class="icon-button" type="button" aria-label="Change theme" title="Change theme" data-i18n-aria-label="changeTheme" data-i18n-title="changeTheme">◐</button>
+      <button id="theme" class="icon-button" type="button" data-i18n-aria-label="changeTheme" data-i18n-title="changeTheme">◐</button>
     </header>
 
     <main>
       <section class="master card">
         <div>
-          <strong data-i18n="privacySignals">Privacy signals</strong>
-          <p data-i18n="gpcTopicsProtection">GPC and Topics protection</p>
+          <strong data-i18n="privacySignals"></strong>
+          <p data-i18n="gpcSummary"></p>
         </div>
-        <label class="switch" aria-label="Enable privacy signals" data-i18n-aria-label="enablePrivacySignals">
+        <label class="switch" data-i18n-aria-label="enablePrivacySignals">
           <input id="global-toggle" type="checkbox">
           <span></span>
         </label>
       </section>
 
       <section id="unsupported" class="card unsupported" hidden>
-        <strong data-i18n="unsupportedPageTitle">Site controls are unavailable on this page</strong>
-        <p data-i18n="unsupportedPageDescription">Chrome pages, extension pages, local files, and unsupported address types cannot be saved as site exceptions. The global network rule may still apply.</p>
+        <strong data-i18n="unsupportedPageTitle"></strong>
+        <p data-i18n="unsupportedPageDescription"></p>
       </section>
 
       <div id="site-content" hidden>
         <section class="card">
           <div class="row top-row">
             <div class="domain-wrap">
-              <span class="eyebrow" data-i18n="currentSite">Current site</span>
+              <span class="eyebrow" data-i18n="currentSite"></span>
               <strong id="domain" class="domain"></strong>
             </div>
-            <label class="switch" aria-label="Send GPC for the current site" data-i18n-aria-label="sendGpcCurrentSite">
+            <label class="switch" data-i18n-aria-label="sendGpcCurrentSite">
               <input id="site-toggle" type="checkbox">
               <span></span>
             </label>
           </div>
           <div class="signal-grid">
             <div>
-              <span data-i18n="requestHeaderConfigured">Request header (configured)</span>
+              <span data-i18n="requestHeaderConfigured"></span>
               <output id="header-status" class="status-pill"></output>
             </div>
             <div>
-              <span data-i18n="pageApi">Page API</span>
-              <output id="dom-status" class="status-pill" data-i18n="detecting">Detecting</output>
+              <span data-i18n="pageApi"></span>
+              <output id="dom-status" class="status-pill" data-i18n="detecting"></output>
             </div>
           </div>
+          <p class="site-detail" id="signal-note" hidden></p>
           <p id="site-detail" class="site-detail muted" hidden></p>
-          <button id="reload" class="button reload" type="button" hidden data-i18n="reloadToApply">Reload to apply completely</button>
+          <button id="reload" class="button reload" type="button" hidden data-i18n="reloadToApply"></button>
         </section>
 
-        <section class="card row">
-          <div>
-            <strong data-i18n="blockTopicsTitle">Block Chrome Topics</strong>
-            <p id="topics-detail" data-i18n="topicsDefaultDetail">Disabled at browser level without rewriting site responses</p>
+        <details class="card resource-card" id="diagnostics">
+          <summary><span data-i18n="diagnostics"></span><span id="health" class="status-pill"></span></summary>
+          <div class="checks">
+            <div><span data-i18n="browserSignal"></span><output id="native"></output></div>
+            <div><span data-i18n="siteAccess"></span><output id="access"></output></div>
+            <div><span data-i18n="ruleCheck"></span><output id="rules"></output></div>
+            <div><span data-i18n="scriptCheck"></span><output id="scripts"></output></div>
+            <p class="muted" data-i18n="limitations"></p>
           </div>
-          <label class="switch" aria-label="Block Chrome Topics" data-i18n-aria-label="blockChromeTopics">
-            <input id="topics-toggle" type="checkbox">
-            <span></span>
-          </label>
-        </section>
+        </details>
 
         <details id="resource-details" class="card resource-card">
           <summary>
-            <span data-i18n="resourceDomainsTitle">Resource domains found on this page</span>
+            <span data-i18n="resourceDomainsTitle"></span>
             <span id="resource-count" class="status-pill">0</span>
           </summary>
-          <p class="muted note" data-i18n="resourceDomainsNote">A switch controls GPC when that domain is visited as a top-level site. It does not change current-page requests. Existing Resource Timing entries are read only on demand.</p>
+          <p class="muted note" data-i18n="resourceDomainsNote"></p>
           <div id="resource-list" class="resource-list"></div>
         </details>
 
         <section class="card support-card">
           <div>
-            <span class="eyebrow" data-i18n="siteDeclaration">Site declaration</span>
-            <strong id="support-status" data-i18n="checkingWellKnown">Checking /.well-known/gpc.json…</strong>
+            <span class="eyebrow" data-i18n="siteDeclaration"></span>
+            <strong id="support-status" data-i18n="checkingWellKnown"></strong>
           </div>
           <span id="support-date" class="muted"></span>
+          <button type="button" id="recheck" class="button" data-i18n="recheck"></button>
         </section>
       </div>
 
+      <button class="button" type="button" id="reload-all" hidden></button>
       <p id="error" class="error" role="alert" hidden></p>
     </main>
 
     <footer>
-      <button id="options" class="button" type="button" data-i18n="openOptions">Domain list and settings</button>
+      <button id="options" class="button" type="button" data-i18n="openOptions"></button>
     </footer>
 
     <script type="module" src="popup.js"></script>

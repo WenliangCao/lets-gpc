@@ -9,20 +9,25 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const extensionPath = path.join(root, "extension");
+const extensionPath = process.env.PACKAGE_EXTENSION_DIR || path.join(root, "extension");
 const chromeBinary = process.env.CHROME_BINARY || (process.platform === "darwin"
   ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
   : null);
 const chromeLanguage = process.env.CHROME_LANGUAGE || "en-US";
 
-test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
-  timeout: 30_000,
-}, async (context) => {
+for (const mode of ["default", "native-off", "native-on"]) {
+  test(`Chrome GPC signals and exceptions (${mode})`, { timeout: 30_000 }, context =>
+    runBrowser(context, mode));
+}
+
+async function runBrowser(context, mode) {
+  const forced = mode === "native-on";
   if (!chromeBinary) {
     context.skip("Set CHROME_BINARY to run the real-browser integration test");
     return;
   }
 
+  let delayed;
   const requests = [];
   const server = http.createServer((request, response) => {
     requests.push({
@@ -33,7 +38,9 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
 
     if (request.url === "/.well-known/gpc.json") {
       response.writeHead(200, { "content-type": "application/json" });
-      response.end('{"gpc":true,"lastUpdate":"2026-08-10"}');
+      const finish = () => response.end('{"gpc":true,"lastUpdate":"2026-08-10"}');
+      if (!delayed) delayed = finish;
+      else finish();
       return;
     }
 
@@ -74,6 +81,7 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
           type: typeof navigator.globalPrivacyControl
         };
       </script>
+      ${request.url === "/cross-frame" ? '<script>setInterval(()=>parent.postMessage(navigator.globalPrivacyControl,"*"),50)</script>' : ""}
       <img src="${resourceUrl}" alt="">
       ${socketProbe}
       ${workerProbe}`);
@@ -132,6 +140,9 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
   const redirectOrigin = `http://localhost:${redirectServer.address().port}`;
   const profile = await mkdtemp(path.join(os.tmpdir(), "lets-gpc-chrome-"));
   const chrome = spawn(chromeBinary, [
+    mode === "default" ? "--disable-features=GlobalPrivacyControlApi,GlobalPrivacyControlForce"
+      : forced ? "--enable-features=GlobalPrivacyControlApi,GlobalPrivacyControlForce"
+        : "--enable-features=GlobalPrivacyControlApi",
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",
@@ -149,7 +160,11 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
   const browser = new PipeCdp(chrome.stdio[3], chrome.stdio[4]);
 
   try {
-    await browser.send("Browser.getVersion");
+    const { product } = await browser.send("Browser.getVersion");
+    if (mode !== "default" && Number.parseInt(product.split("/")[1], 10) < 157) {
+      context.skip("Native GPC requires Chrome 157+");
+      return;
+    }
     const { id: extensionId } = await browser.send("Extensions.loadUnpacked", {
       path: extensionPath,
     });
@@ -165,14 +180,12 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
     await waitFor(async () => {
       const value = await worker.evaluate(`Promise.all([
         chrome.declarativeNetRequest.getDynamicRules(),
-        chrome.scripting.getRegisteredContentScripts(),
-        chrome.privacy.websites.topicsEnabled.get({})
-      ]).then(([rules, scripts, topics]) => ({
+        chrome.scripting.getRegisteredContentScripts()
+      ]).then(([rules, scripts]) => ({
         rules: rules.length,
         scripts: scripts.length,
-        topics: topics.value
       }))`);
-      return value.rules === 1 && value.scripts === 1 && value.topics === false
+      return value.rules === 1 && value.scripts === 1
         ? value
         : null;
     }, 10_000, "extension initialization");
@@ -210,11 +223,20 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
         "Worker fetch",
       );
       assert.deepEqual(headerValues(workerRequest.rawHeaders, "sec-gpc"), ["1"]);
-      assert.equal(await waitFor(
+      const workerType = await waitFor(
         () => enabledPage.evaluate("window.workerGpcType || null"),
         5_000,
         "WorkerNavigator limitation result",
-      ), "undefined");
+      );
+      assert.ok(["undefined", "boolean"].includes(workerType));
+      const sibling = await openPage(browser, origin + "/sibling");
+      const frame = await sibling.evaluate(`new Promise(resolve => {
+        const iframe = document.createElement("iframe");
+        iframe.onload = () => resolve(iframe.contentWindow.inlineGpc);
+        iframe.src = "/frame";
+        document.body.append(iframe);
+      })`);
+      assert.deepEqual(frame, { type: "boolean", value: true });
 
       await browser.send("Target.activateTarget", { targetId: enabledPage.targetId });
       const popup = await openPage(
@@ -242,6 +264,9 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
         const expectedSupport = await popup.evaluate(
           "chrome.i18n.getMessage('supportSupported')",
         );
+        await waitFor(() => delayed, 3000, "declaration request");
+        await waitFor(() => popup.evaluate('document.getElementById("dom-status").textContent === "true"'), 2000, "local status before declaration");
+        delayed();
         const popupState = await waitFor(async () => {
           const value = await popup.evaluate(`({
             domain: document.querySelector("#domain").textContent,
@@ -253,7 +278,7 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
             support: document.querySelector("#support-status").textContent
           })`);
           return value.domain === "127.0.0.1"
-            && value.support === expectedSupport
+            && value.dom === "true" && value.support === expectedSupport
             ? value
             : null;
         }, 5_000, "popup state");
@@ -266,7 +291,21 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
           dom: "true",
           support: expectedSupport,
         });
-        await captureUi(popup, "popup.png");
+        assert.equal(await popup.evaluate(`document.getElementById("health").classList.contains("on")`), true);
+        const native = await popup.evaluate('document.getElementById("native").textContent');
+        if (mode !== "default") assert.equal(native, String(forced));
+        const declarations = () => requests.filter(r => r.url === "/.well-known/gpc.json").length;
+        const before = declarations();
+        const cached = await openPage(browser, `chrome-extension://${extensionId}/popup.html`, { background: true });
+        try {
+          await waitFor(() => cached.evaluate(`document.getElementById("support-status").textContent === chrome.i18n.getMessage("supportSupported")`), 3000, "cached declaration");
+          assert.equal(declarations(), before);
+        } finally {
+          await cached.close();
+        }
+        await popup.evaluate('document.getElementById("recheck").click()');
+        await waitFor(() => declarations() > before, 3000, "fresh declaration");
+        if (mode === "default") await captureUi(popup, "popup.png");
 
         await popup.evaluate("document.querySelector('#site-toggle').click()");
         const toggled = await waitFor(async () => {
@@ -275,9 +314,29 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
             reload: document.querySelector("#reload").hidden,
             error: document.querySelector("#error").hidden
           })`);
-          return !value.site && !value.reload ? value : null;
+          return !value.site && value.reload === forced
+            && await popup.evaluate('!document.getElementById("site-toggle").disabled')
+            ? value : null;
         }, 5_000, "popup site toggle");
-        assert.deepEqual(toggled, { site: false, reload: false, error: true });
+        assert.deepEqual(toggled, { site: false, reload: forced, error: true });
+        const pending = await popup.evaluate(`chrome.runtime.sendMessage({type:"get-state"}).then(r=>r.value.pending)`);
+        assert.equal(pending.length, forced ? 0 : 2);
+        await enabledPage.evaluate('fetch("/after-toggle").then(() => true)');
+        assert.equal(requests.find(r => r.url === "/after-toggle").headers["sec-gpc"], "1");
+        await sibling.evaluate('fetch("/second-tab").then(() => true)');
+        assert.equal(requests.find(r => r.url === "/second-tab").headers["sec-gpc"], "1");
+        if (forced) await sibling.send("Page.reload");
+        const reload = await popup.evaluate(`chrome.runtime.sendMessage({type:"reload",ids:${JSON.stringify(pending)}})`);
+        assert.ok(reload.ok, reload.error);
+        await waitFor(() => requests.filter(r => r.url === "/sibling").length === 2, 3000, "reload");
+        await waitFor(() => sibling.evaluate(`window.inlineGpc?.value === ${forced} && document.readyState === "complete"`), 3000, "new page value");
+        await sibling.evaluate('fetch("/after-reload").then(() => true)');
+        assert.equal(requests.find(r => r.url === "/after-reload").headers["sec-gpc"], forced ? "1" : undefined);
+        await sibling.close();
+        if (forced) {
+          const note = await popup.evaluate('document.getElementById("signal-note").textContent');
+          assert.equal(note, await popup.evaluate('chrome.i18n.getMessage("nativeOn")'));
+        }
       } finally {
         await popup.close();
       }
@@ -285,6 +344,7 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
       await enabledPage.close();
     }
 
+    if (mode !== "default") return;
     const options = await openPage(
       browser,
       `chrome-extension://${extensionId}/options.html`,
@@ -368,6 +428,13 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
       );
       assert.equal(pageRequest.headers["sec-gpc"], "1");
       assert.equal(recipientRequest.headers["sec-gpc"], "1");
+      await recipientPage.evaluate(`(() => {
+        const frame = document.createElement("iframe");
+        window.onmessage = event => { window.frameGpc = event.data; };
+        frame.src = "${origin}/cross-frame";
+        document.body.append(frame);
+      })()`);
+      await waitFor(() => recipientPage.evaluate("window.frameGpc === true"), 3000, "enabled iframe under exception rules");
     } finally {
       await recipientPage.close();
     }
@@ -380,8 +447,8 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
         5_000,
         "excluded page inline signal",
       );
-      assert.equal(inline.value, undefined);
-      assert.equal(inline.type, "undefined");
+      assert.equal(inline.value, false);
+      assert.deepEqual(inline, { value: false, type: "boolean" });
       await waitFor(
         () => requests.find((request) => request.url === "/excluded"),
         5_000,
@@ -391,6 +458,13 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
         requests.find((request) => request.url === "/excluded").headers["sec-gpc"],
         undefined,
       );
+      await excludedPage.evaluate(`(() => {
+        const frame = document.createElement("iframe");
+        window.onmessage = e => { window.frameGpc = e.data; };
+        frame.src = "http://localhost:${address.port}/cross-frame";
+        document.body.append(frame);
+      })()`);
+      await waitFor(() => excludedPage.evaluate("window.frameGpc === false"), 3000, "excluded iframe");
       const excludedChild = await waitFor(
         () => requests.find((request) =>
           request.url.startsWith("/pixel")
@@ -453,7 +527,7 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
           5_000,
           "localhost subdomain exception",
         );
-        assert.equal(inline.type, "undefined");
+        assert.deepEqual(inline, { value: false, type: "boolean" });
         const inheritedRequest = requests.find(
           (request) => request.url === "/inherited-exception",
         );
@@ -538,7 +612,7 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
               detail: document.querySelector("#site-detail").textContent,
               dom: document.querySelector("#dom-status").textContent
             })`);
-            return value.domain === "[::1]" ? value : null;
+            return value.domain === "[::1]" && value.dom === "true" ? value : null;
           }, 5_000, "IPv6 popup state");
           assert.equal(popupState.checked, true);
           assert.equal(popupState.disabled, true);
@@ -556,6 +630,11 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
         await ipv6Page.close();
       }
 
+      const history = await optionsAgain.evaluate(`chrome.runtime.sendMessage({type:"get-export-data"})`);
+      assert.ok(history.value.domains.every(d => d.flags === 0));
+      await optionsAgain.evaluate(`chrome.runtime.sendMessage({
+        type: "history", pages: true, resources: true, days: 0
+      })`);
       const freshExport = await optionsAgain.evaluate(`Promise.all([
         chrome.runtime.sendMessage({
           type: "record-hosts",
@@ -615,6 +694,14 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
         await cappedOptions.close();
       }
 
+      const migrated = await optionsAgain.evaluate(`chrome.runtime.sendMessage({type:"get-export-data"}).then(r=>r.value.settings)`);
+      assert.equal(migrated.recordResources, false);
+      assert.equal("blockTopics" in migrated, false);
+      await optionsAgain.evaluate(`chrome.runtime.sendMessage({type:"set-host",host:"domain-1.example",enabled:false})`);
+      await optionsAgain.evaluate(`chrome.runtime.sendMessage({type:"history",pages:true,resources:false,days:7})`);
+      const pruned = await optionsAgain.evaluate(`chrome.runtime.sendMessage({type:"get-export-data"}).then(r=>r.value.domains)`);
+      assert.deepEqual(pruned, [{host:"domain-1.example",lastSeen:0,flags:0}]);
+
       const responses = await optionsAgain.evaluate(`Promise.all([
         chrome.runtime.sendMessage({ type: "set-global", enabled: false }),
         chrome.runtime.sendMessage({ type: "set-theme", theme: "dark" })
@@ -628,23 +715,37 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
     const disabledState = await worker.evaluate(`Promise.all([
       chrome.declarativeNetRequest.getDynamicRules(),
       chrome.scripting.getRegisteredContentScripts(),
-      chrome.privacy.websites.topicsEnabled.get({}),
       chrome.storage.local.get(null)
-    ]).then(([rules, scripts, topics, storage]) => ({
+    ]).then(([rules, scripts, storage]) => ({
       rules: rules.length,
       scripts: scripts.length,
-      topics: topics.value,
-      topicsControl: topics.levelOfControl,
       settings: storage.settings,
       domainCount: storage.domainCount,
       domainKeys: Object.keys(storage).filter((key) => key.startsWith("domain:")).length
     }))`);
     assert.equal(disabledState.rules, 0);
     assert.equal(disabledState.scripts, 0);
-    assert.notEqual(disabledState.topicsControl, "controlled_by_this_extension");
     assert.equal(disabledState.settings.enabled, false);
     assert.equal(disabledState.settings.theme, "dark");
     assert.equal(disabledState.domainCount, disabledState.domainKeys);
+    const off = await openPage(browser, origin + "/off");
+    const control = await openPage(browser, `chrome-extension://${extensionId}/options.html`);
+    try {
+      assert.deepEqual(await off.evaluate("window.inlineGpc"), {type:"boolean",value:false});
+      const result = await control.evaluate(`chrome.runtime.sendMessage({type:"set-global",enabled:true})`);
+      assert.ok(result.ok, result.error);
+      await off.evaluate('fetch("/still-off").then(() => true)');
+      assert.equal(requests.find(r => r.url === "/still-off").headers["sec-gpc"], undefined);
+      await off.send("Page.navigate", {url: origin + "/on"});
+      await waitFor(() => off.evaluate("window.inlineGpc?.value === true"), 3000, "enabled on navigation");
+      await waitFor(() => worker.evaluate("chrome.declarativeNetRequest.getSessionRules().then(r=>!r.length)"), 3000, "released document");
+      await off.evaluate('fetch("/now-on").then(() => true)');
+      assert.equal(requests.find(r => r.url === "/now-on").headers["sec-gpc"], "1");
+      assert.ok(await worker.evaluate('chrome.storage.local.get("domain:127.0.0.1").then(s=>s["domain:127.0.0.1"]?.[1] === 1)'));
+    } finally {
+      await control.close();
+      await off.close();
+    }
   } finally {
     redirectServer.close();
     server.close();
@@ -682,7 +783,7 @@ test("Chrome sends Sec-GPC and exposes the page API with working exceptions", {
       retryDelay: 100,
     });
   }
-});
+}
 
 function headerValues(rawHeaders, name) {
   const values = [];

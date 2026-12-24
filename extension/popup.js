@@ -1,7 +1,6 @@
 import {
   classifyGpcSupport,
   disabledByHost,
-  hostFromUrl,
   isHostDisabled,
   normalizeHost,
 } from "./core.js";
@@ -30,8 +29,7 @@ const elements = Object.fromEntries(
     "header-status",
     "dom-status",
     "reload",
-    "topics-toggle",
-    "topics-detail",
+    "health", "native", "rules", "scripts", "access", "signal-note", "reload-all", "recheck",
     "resource-details",
     "resource-count",
     "resource-list",
@@ -48,33 +46,29 @@ let pageSnapshot;
 
 void initialize().catch(showError);
 
-elements["global-toggle"].addEventListener("change", async (event) => {
-  if (await mutate({ type: "set-global", enabled: event.target.checked })) {
-    markReloadRequired();
-  }
+elements["global-toggle"].addEventListener("change", event => {
+  void mutate({ type: "set-global", enabled: event.target.checked });
 });
 
-elements["site-toggle"].addEventListener("change", async (event) => {
-  if (await mutate({
-    type: "set-host",
-    host: state.host,
-    enabled: event.target.checked,
-  })) {
-    markReloadRequired();
-  }
+elements["site-toggle"].addEventListener("change", event => {
+  void mutate({ type: "set-host", host: state.host, enabled: event.target.checked });
 });
 
-elements["topics-toggle"].addEventListener("change", async (event) => {
-  await mutate({ type: "set-topics", blocked: event.target.checked });
+elements["reload-all"].addEventListener("click", async () => {
+  if (!confirm(msg("confirmReload"))) return;
+  await sendMessage({ type: "reload", ids: state.pending, incognito: activeTab.incognito });
+  window.close();
 });
+
+elements.recheck.addEventListener("click", () => void check(true).catch(showError));
 
 elements.theme.addEventListener("click", async () => {
   const theme = nextTheme(state.settings.theme);
   await mutate({ type: "set-theme", theme });
 });
 
-elements.reload.addEventListener("click", () => {
-  if (activeTab?.id) void chrome.tabs.reload(activeTab.id);
+elements.reload.addEventListener("click", async () => {
+  await sendMessage({ type: "reload", ids: [activeTab.id], incognito: activeTab.incognito });
   window.close();
 });
 
@@ -88,16 +82,25 @@ elements["resource-details"].addEventListener("toggle", () => {
 
 async function initialize() {
   [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  state = await sendMessage({ type: "get-state", url: activeTab?.url });
+  await check(false);
+}
+
+async function check(force) {
+  state = await sendMessage({ type: "get-state", url: activeTab?.url, tabId: activeTab?.id });
   applyTheme(state.settings.theme);
   render();
 
   if (!state.host || !activeTab?.id) return;
 
-  [pageSnapshot] = await Promise.all([
-    inspectPage(activeTab.id, !activeTab.incognito),
-    inspectSupport(activeTab.url),
+  void inspectSupport(activeTab.url, force).catch(showError);
+  const [snapshot, native] = await Promise.all([
+    inspectPage(activeTab.id, !activeTab.incognito && state.settings.recordResources),
+    chrome.scripting.executeScript({
+      target: { tabId: activeTab.id }, world: "ISOLATED",
+      func: () => navigator.globalPrivacyControl ?? null,
+    }).catch(() => []),
   ]);
+  pageSnapshot = { ...snapshot, native: native[0]?.result };
   renderPageSnapshot();
 }
 
@@ -139,14 +142,27 @@ async function inspectPage(tabId, recordResources) {
   }
 }
 
-async function inspectSupport(urlValue) {
+let requestNumber = 0;
+async function inspectSupport(urlValue, force) {
+  const request = ++requestNumber;
+  const key = "declaration:" + activeTab.id;
+  const cache = chrome.storage.session;
   const origin = new URL(urlValue).origin;
+  if (!activeTab.incognito && !force) {
+    const cached = (await cache.get(key))[key];
+    if (cached?.origin === origin && cached.expires > Date.now()) {
+      if (request === requestNumber) renderSupport(cached.result);
+      return;
+    }
+  }
+  elements["support-status"].textContent = msg("checkingWellKnown");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 2500);
 
   try {
     const response = await fetch(`${origin}/.well-known/gpc.json`, {
       credentials: "omit",
+      cache: "no-store",
       headers: { Accept: "application/json" },
       redirect: "error",
       signal: controller.signal,
@@ -156,13 +172,21 @@ async function inspectSupport(urlValue) {
       data = await readSmallJson(response);
     } catch {}
 
-    renderSupport(classifyGpcSupport({
+    const result = classifyGpcSupport({
       ok: response.ok,
       contentType: response.headers.get("content-type") || "",
       data,
-    }));
+    });
+    if (request !== requestNumber) return;
+    renderSupport(result);
+    if (!activeTab.incognito) {
+      await cache.set({ [key]: { origin, result, expires: Date.now() + 60000 } }).catch(() => {});
+    }
   } catch {
-    renderSupport({ kind: "unknown", lastUpdate: null });
+    if (request === requestNumber) {
+      renderSupport({ kind: "unknown", lastUpdate: null });
+      if (!activeTab.incognito) await cache.remove(key);
+    }
   } finally {
     clearTimeout(timeout);
   }
@@ -173,12 +197,12 @@ async function mutate(message) {
   hideError();
   try {
     await sendMessage(message);
-    state = await sendMessage({ type: "get-state", url: activeTab?.url });
+    state = await sendMessage({ type: "get-state", url: activeTab?.url, tabId: activeTab?.id });
     applyTheme(state.settings.theme);
     return true;
   } catch (error) {
     showError(error);
-    state = await sendMessage({ type: "get-state", url: activeTab?.url });
+    state = await sendMessage({ type: "get-state", url: activeTab?.url, tabId: activeTab?.id });
     return false;
   } finally {
     setBusy(false);
@@ -200,6 +224,9 @@ function render() {
   elements["site-content"].hidden = !supported;
   elements.theme.title = msg("themeCurrent", themeLabel(settings.theme));
 
+  elements["reload-all"].hidden = !state.pending.some(id => id !== activeTab?.id);
+  elements["reload-all"].textContent = msg("reloadAll", String(state.pending.length));
+  elements.reload.hidden = !state.pending.includes(activeTab?.id);
   if (!supported) return;
 
   elements.domain.textContent = state.host;
@@ -231,28 +258,28 @@ function render() {
         : msg("headerNotAdded"),
     headerActive,
   );
-  elements["topics-toggle"].checked = settings.blockTopics;
-  elements["topics-toggle"].disabled = !settings.enabled;
-
-  const topicsControlled = state.topics.levelOfControl === "controlled_by_this_extension";
-  elements["topics-detail"].textContent = state.topics.blocked
-    ? topicsControlled
-      ? msg("topicsBlockedByExtension")
-      : msg("topicsBlockedElsewhere")
-    : msg("topicsNotBlocked");
+  const status = ok => ok ? msg("pass") : msg("fail");
+  elements.rules.textContent = status(state.rulesOk);
+  elements.scripts.textContent = status(state.scriptsOk);
+  elements.access.textContent = status(state.hostAccess);
 }
 
 function renderPageSnapshot() {
   if (!state?.host || !pageSnapshot) return;
 
   const visible = pageSnapshot.gpc;
-  const configured = state.hostEnabled && state.hostAccess;
-  if (
-    pageSnapshot.gpcType !== "unavailable"
-    && visible !== configured
-  ) {
-    markReloadRequired();
-  }
+  const native = pageSnapshot.native;
+  const pending = state.pending.includes(activeTab.id);
+  const expected = native === true || (pending ? !state.hostEnabled : state.hostEnabled);
+  const ok = state.hostAccess && state.rulesOk && state.scriptsOk
+    && pageSnapshot.gpcType === "boolean" && visible === expected;
+  elements.native.textContent = typeof native === "boolean" ? String(native) : msg("unknown");
+  setPill(elements.health, ok ? msg("pass") : msg("fail"), ok);
+  const note = elements["signal-note"];
+  note.hidden = ok && !(native === true && !state.hostEnabled) && !pending;
+  note.textContent = !ok ? msg("conflict") : native === true && !state.hostEnabled
+    ? msg("nativeOn") : msg("pending");
+
   const label = visible
     ? "true"
     : pageSnapshot.gpcType === "undefined"
@@ -308,13 +335,7 @@ function resourceRow(host) {
     || !exceptionSupported
     || Boolean(inherited && inherited !== host);
   input.addEventListener("change", async () => {
-    const affectsCurrent = isHostDisabled(state.host, [host]);
-    if (
-      await mutate({ type: "set-host", host, enabled: input.checked })
-      && affectsCurrent
-    ) {
-      markReloadRequired();
-    }
+    await mutate({ type: "set-host", host, enabled: input.checked });
   });
 
   const track = document.createElement("span");
@@ -340,10 +361,6 @@ function setPill(element, text, on) {
   element.classList.toggle("on", on);
 }
 
-function markReloadRequired() {
-  elements.reload.hidden = false;
-}
-
 function setBusy(busy) {
   for (const control of document.querySelectorAll("button, input")) {
     if (busy) {
@@ -366,7 +383,7 @@ async function readSmallJson(response) {
 
   const reader = response.body?.getReader();
   if (!reader) return null;
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let text = "";
   let size = 0;
 

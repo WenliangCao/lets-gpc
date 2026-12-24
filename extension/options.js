@@ -21,8 +21,7 @@ const elements = Object.fromEntries(
   [
     "theme",
     "global-toggle",
-    "topics-toggle",
-    "topics-detail",
+    "pages", "resources", "days", "reload-all",
     "domain-count",
     "export",
     "import",
@@ -50,10 +49,18 @@ elements["global-toggle"].addEventListener("change", async (event) => {
   }
 });
 
-elements["topics-toggle"].addEventListener("change", async (event) => {
-  if (await mutate({ type: "set-topics", blocked: event.target.checked })) {
-    showNotice(msg("topicsUpdated"), true);
-  }
+for (const input of [elements.pages, elements.resources, elements.days]) {
+  input.addEventListener("change", async () => {
+    await mutate({
+      type: "history", pages: elements.pages.checked,
+      resources: elements.resources.checked, days: Number(elements.days.value),
+    });
+  });
+}
+
+elements["reload-all"].addEventListener("click", async () => {
+  if (!confirm(msg("confirmReload"))) return;
+  await mutate({ type: "reload", ids: state.pending });
 });
 
 elements.theme.addEventListener("click", async () => {
@@ -75,7 +82,7 @@ elements.export.addEventListener("click", async () => {
     const snapshot = await sendMessage({ type: "get-export-data" });
     const payload = {
       format: "lets-gpc",
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       ...snapshot,
     };
@@ -199,20 +206,19 @@ async function mutate(message) {
     return false;
   } finally {
     setBusy(false);
-    if (state) elements["topics-toggle"].disabled = !state.settings.enabled;
   }
 }
 
 function render() {
   const settings = state.settings;
   elements["global-toggle"].checked = settings.enabled;
-  elements["topics-toggle"].checked = settings.blockTopics;
-  elements["topics-toggle"].disabled = !settings.enabled;
+  elements.pages.checked = settings.recordPages;
+  elements.resources.checked = settings.recordResources;
+  elements.days.value = String(settings.retentionDays);
+  elements["reload-all"].hidden = !state.pending.length;
+  elements["reload-all"].textContent = msg("reloadAll", String(state.pending.length));
   elements.theme.textContent = msg("themeCurrent", themeLabel(settings.theme));
   elements["domain-count"].textContent = String(domains.length);
-  elements["topics-detail"].textContent = state.topics.blocked
-    ? msg("topicsCurrentlyBlocked")
-    : msg("topicsCurrentlyAvailable");
   renderDomains();
 }
 

@@ -13,9 +13,22 @@ mkdir -p "$output_dir"
 rm -f "$output_dir/lets-gpc.zip" "$archive"
 cp -R "$project_dir/extension/." "$stage_dir/"
 cp "$project_dir/LICENSE" "$project_dir/NOTICE" "$stage_dir/"
+# Compact presentation files only. Keep the executable source intact for review.
+node --input-type=module - "$stage_dir" <<'JS'
+import { readFileSync, writeFileSync, readdirSync } from "node:fs";
+process.chdir(process.argv[2]);
+for (const file of readdirSync(".", { recursive: true })) {
+  if (!/\.(?:html|css|json)$/.test(file)) continue;
+  const text = readFileSync(file, "utf8");
+  const compact = file.endsWith(".json") ? JSON.stringify(JSON.parse(text))
+    : file.endsWith(".css") ? text.replace(/\s*([{};,])\s*/g, "$1").replace(/;}/g, "}")
+      : text.replace(/^ +/gm, "").replace(/\n+/g, "\n");
+  writeFileSync(file, compact);
+}
+JS
 find "$stage_dir" -exec touch -t 198001010000 {} +
 cd "$stage_dir"
-find . -type f -print | LC_ALL=C sort | zip -q -X "$archive" -@
+find . -type f -print | LC_ALL=C sort | zip -9 -q -X "$archive" -@
 unzip -tq "$archive" >/dev/null
 unzip -q "$archive" -d "$verify_dir"
 

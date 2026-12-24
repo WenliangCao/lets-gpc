@@ -45,8 +45,8 @@ test("normalizeSettings supplies defaults and canonicalizes exceptions", () => {
     theme: "dark",
     disabledHosts: ["B.example", "a.example", "b.example", "bad host"],
   }), {
+    ...DEFAULT_SETTINGS,
     enabled: false,
-    blockTopics: false,
     theme: "dark",
     disabledHosts: ["a.example", "b.example"],
   });
@@ -236,3 +236,17 @@ function validImportSettings(overrides = {}) {
     ...overrides,
   };
 }
+
+test("version 2 preserves explicit history choices and rejects invalid retention", () => {
+  const settings = { ...DEFAULT_SETTINGS, recordPages: true, retentionDays: 30 };
+  const payload = { format: "lets-gpc", version: 2, domains: [], settings };
+  assert.deepEqual(normalizeImportPayload(payload).settings, settings);
+  for (const value of [-1, 1, "7", null]) {
+    assert.throws(() => normalizeImportPayload({
+      ...payload, settings: { ...settings, retentionDays: value },
+    }), /Invalid settings/);
+  }
+  assert.equal(normalizeImportPayload({
+    ...payload, version: 1, settings: validImportSettings({ recordPages: true }),
+  }).settings.recordPages, false);
+});

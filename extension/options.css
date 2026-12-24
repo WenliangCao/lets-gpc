@@ -227,3 +227,7 @@ code {
     display: none;
   }
 }
+
+select { background: var(--surface); color: inherit; border: 1px solid var(--border); padding: 7px; border-radius: 6px; }
+.protection-grid .setting { padding: 14px 0; }
+.protection-grid > p { font-size: 12px; margin: 4px 0; }

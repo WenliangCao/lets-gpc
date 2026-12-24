@@ -10,6 +10,8 @@ import {
   buildGpcRule,
   disabledByHost,
   domainStorageKey,
+  documentRule,
+  HTTP_MATCHES,
   hostFromUrl,
   isHostDisabled,
   normalizeImportPayload,
@@ -22,6 +24,14 @@ const RESOURCE = 2;
 const DOMAIN_RECORD_TTL_MS = 5 * 60 * 1_000;
 let mutationQueue = Promise.resolve();
 let settingsCache;
+let lastPrune = 0;
+const dnr = chrome.declarativeNetRequest;
+const FRAME_ID = "lets-gpc-frames";
+
+chrome.tabs.onRemoved.addListener((id) => {
+  void chrome.storage.session.remove(`declaration:${id}`);
+  void enqueueMutation(() => releaseDocument(id)).catch(reportError);
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   void enqueueMutation(installOrUpgrade).catch(reportError);
@@ -33,12 +43,24 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!changeInfo.url) return;
+  void chrome.storage.session.remove(`declaration:${tabId}`);
   void enqueueMutation(
     () => handleNavigation(tabId, changeInfo.url, tab.incognito),
   ).catch(reportError);
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (_sender.tab && !_sender.url?.startsWith(chrome.runtime.getURL(""))) {
+    const { tab, frameId, documentId } = _sender;
+    if (message?.type === "navigated" && frameId === 0) {
+      void enqueueMutation(() => releaseDocument(tab.id)).catch(reportError);
+    } else if (message?.type === "frame" && frameId > 0) {
+      void enqueueMutation(() => applyFrame(tab, documentId)).catch(reportError);
+    }
+    sendResponse();
+    return;
+  }
+  if (!_sender.url?.startsWith(chrome.runtime.getURL(""))) return;
   handleMessage(message).then(
     (value) => sendResponse({ ok: true, value }),
     (error) => sendResponse({ ok: false, error: error.message }),
@@ -62,19 +84,34 @@ async function installOrUpgrade() {
 async function handleMessage(message) {
   switch (message?.type) {
     case "get-state":
-      return enqueueMutation(() => getState(message.url));
+      return enqueueMutation(() => getState(message.url, message.tabId));
     case "get-export-data":
       return enqueueMutation(getExportData);
     case "set-global":
       return updateSettings((settings) => ({
         ...settings,
         enabled: Boolean(message.enabled),
-      }), { signals: true, topics: true, badges: true });
-    case "set-topics":
-      return updateSettings((settings) => ({
-        ...settings,
-        blockTopics: Boolean(message.blocked),
-      }), { topics: true });
+      }), { signals: true, badges: true });
+    case "history":
+      return enqueueMutation(async () => {
+        await updateSettingsNow(settings => ({
+          ...settings,
+          recordPages: message.pages,
+          recordResources: message.resources,
+          retentionDays: message.days,
+        }));
+        await pruneHistory(true);
+      });
+    case "reload":
+      return enqueueMutation(async () => {
+        const ids = await pendingTabs(Boolean(message.incognito));
+        const selected = ids.filter(id => message.ids.includes(id));
+        if (!selected.length) return;
+        await dnr.updateSessionRules({ removeRuleIds: selected });
+        await syncFrames(await getSettings());
+        await Promise.allSettled(selected.map(id => chrome.tabs.reload(id)));
+        await refreshBadges(await getSettings());
+      });
     case "set-theme":
       return updateSettings((settings) => ({
         ...settings,
@@ -106,13 +143,24 @@ async function getSettings() {
   return settingsCache;
 }
 
-async function getState(url) {
+async function getState(url, tabId) {
+  await pruneHistory();
   const settings = await getSettings();
   const host = hostFromUrl(url);
-  const [topics, hostAccess] = await Promise.all([
-    chrome.privacy.websites.topicsEnabled.get({}),
+  const tab = tabId ? await chrome.tabs.get(tabId) : null;
+  const [pending, hostAccess, rules, scripts] = await Promise.all([
+    pendingTabs(Boolean(tab?.incognito)),
     host ? hasHostAccess(url) : false,
+    dnr.getDynamicRules(),
+    chrome.scripting.getRegisteredContentScripts(),
   ]);
+  const rule = rules.find(r => r.id === GPC_RULE_ID);
+  const script = scripts.find(s => s.id === GPC_SCRIPT_ID);
+  const expected = buildContentScript(settings);
+  const frames = scripts.some(s => s.id === FRAME_ID);
+  const bridgeNeeded = await needsBridge(settings);
+  if (expected) expected.allFrames = !bridgeNeeded;
+  const equal = (a, b) => JSON.stringify([...(a || [])].sort()) === JSON.stringify([...(b || [])].sort());
   const exceptionSupported = Boolean(normalizeHost(host));
   const disabledBy = exceptionSupported
     ? disabledByHost(host, settings.disabledHosts)
@@ -127,17 +175,24 @@ async function getState(url) {
     hostEnabled: Boolean(
       host && settings.enabled && !disabledBy,
     ),
-    topics: {
-      blocked: topics.value === false,
-      levelOfControl: topics.levelOfControl,
-    },
+    pending,
+    rulesOk: settings.enabled ? Boolean(rule
+      && rule.action.requestHeaders?.some(h => h.header.toLowerCase() === "sec-gpc"
+        && h.operation === "set" && h.value === "1")
+      && equal(rule.condition.excludedTopDomains, settings.disabledHosts)
+      && equal(rule.condition.resourceTypes, buildGpcRule(settings).condition.resourceTypes)) : !rule,
+    scriptsOk: frames === bridgeNeeded && (expected ? Boolean(script && script.world === "MAIN"
+      && script.runAt === "document_start" && script.js.includes("gpc.js")
+      && Boolean(script.allFrames) === expected.allFrames
+      && equal(script.excludeMatches, expected.excludeMatches)
+      && equal(script.matches, HTTP_MATCHES)) : !script),
   };
 }
 
 async function getExportData() {
+  await pruneHistory();
   const stored = await chrome.storage.local.get(null);
-  settingsCache ||= normalizeSettings(stored[SETTINGS_KEY] || DEFAULT_SETTINGS);
-  const settings = settingsCache;
+  const settings = await getSettings();
   const domains = [];
 
   for (const [key, value] of Object.entries(stored)) {
@@ -169,15 +224,13 @@ async function updateSettingsNow(mutator, effects = {}) {
   settingsCache = next;
 
   try {
-    if (effects.signals) await reconcileSignals(next);
-    if (effects.topics) await applyTopics(next);
+    if (effects.signals) await reconcileSignals(next, previous);
     if (effects.badges) await refreshBadges(next);
     return next;
   } catch (error) {
     await chrome.storage.local.set({ [SETTINGS_KEY]: previous });
     settingsCache = previous;
-    if (effects.signals) await reconcileSignals(previous);
-    if (effects.topics) await applyTopics(previous);
+    if (effects.signals) await reconcileSignals(previous, next);
     if (effects.badges) await refreshBadges(previous);
     throw error;
   }
@@ -228,43 +281,120 @@ async function setHostEnabledNow(host, enabled) {
 async function reconcile(settingsValue) {
   const settings = settingsValue || await getSettings();
   await reconcileSignals(settings);
-  await applyTopics(settings);
+  await pruneHistory(true);
 }
 
-async function reconcileSignals(settings) {
+async function reconcileSignals(settings, previous) {
+  if (previous) await pinDocuments(previous, settings);
+  await syncFrames(settings);
   const rule = buildGpcRule(settings);
-  const script = buildContentScript(settings);
 
   await chrome.declarativeNetRequest.updateDynamicRules({
     removeRuleIds: [GPC_RULE_ID],
     addRules: rule ? [rule] : [],
   });
+}
 
-  const registered = await chrome.scripting.getRegisteredContentScripts({
-    ids: [GPC_SCRIPT_ID],
-  });
-  if (script && registered.length) {
-    await chrome.scripting.updateContentScripts([script]);
-  } else if (registered.length) {
-    await chrome.scripting.unregisterContentScripts({ ids: [GPC_SCRIPT_ID] });
-  } else if (script) {
-    await chrome.scripting.registerContentScripts([script]);
+function enabledFor(settings, host) {
+  return settings.enabled && !isHostDisabled(host, settings.disabledHosts);
+}
+
+async function pendingTabs(incognito) {
+  const rules = await dnr.getSessionRules();
+  if (!rules.length) return [];
+  const ids = new Set(rules.map(rule => rule.id));
+  const tabs = await chrome.tabs.query({});
+  return tabs.filter(tab => tab.incognito === incognito && ids.has(tab.id)).map(tab => tab.id);
+}
+
+async function needsBridge(settings) {
+  return (settings.enabled && settings.disabledHosts.length > 0)
+    || (await dnr.getSessionRules()).length > 0;
+}
+
+async function syncFrames(settings) {
+  const bridge = await needsBridge(settings);
+  const script = buildContentScript(settings);
+  if (script) script.allFrames = !bridge;
+  const desired = [script, bridge && {
+    id: FRAME_ID, js: ["frames.js"], matches: [...HTTP_MATCHES],
+    allFrames: true, runAt: "document_start", matchOriginAsFallback: true,
+  }].filter(Boolean);
+  const current = await chrome.scripting.getRegisteredContentScripts();
+  const ids = current.map(s => s.id).filter(id => !desired.some(s => s.id === id));
+  if (ids.length) await chrome.scripting.unregisterContentScripts({ ids });
+  for (const item of desired) {
+    if (current.some(s => s.id === item.id)) await chrome.scripting.updateContentScripts([item]);
+    else await chrome.scripting.registerContentScripts([item]);
   }
 }
 
-async function applyTopics(settings) {
-  const topicsSetting = chrome.privacy.websites.topicsEnabled;
-  try {
-    if (settings.enabled && settings.blockTopics) {
-      await topicsSetting.set({ value: false, scope: "regular" });
-    } else {
-      await topicsSetting.clear({ scope: "regular" });
+async function pinDocuments(previous, next) {
+  const tabs = await chrome.tabs.query({ url: [...HTTP_MATCHES] });
+  const pinned = new Map((await dnr.getSessionRules()).map(rule => [rule.id, rule]));
+  const removeRuleIds = [...pinned.keys()];
+  const addRules = [];
+  await Promise.all(tabs.map(async tab => {
+    const host = hostFromUrl(tab.url);
+    if (!host || tab.discarded || tab.id <= 0) return;
+    const old = pinned.get(tab.id);
+    const cached = old ? old.action.type === "modifyHeaders" : enabledFor(previous, host);
+    if (cached === enabledFor(next, host)) return;
+    if (!old) {
+      const [native] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id }, world: "ISOLATED", injectImmediately: true,
+        func: () => navigator.globalPrivacyControl === true,
+      }).catch(() => []);
+      if (!native || native.result) return;
     }
-  } catch (error) {
-    // Enterprise policy or a higher-priority extension may own this setting.
-    // GPC remains functional and the UI reports the effective Topics value.
-    reportError(error);
+    addRules.push(documentRule(tab.id, cached));
+  }));
+  if (removeRuleIds.length || addRules.length) {
+    await dnr.updateSessionRules({ removeRuleIds, addRules });
   }
+}
+
+async function releaseDocument(id) {
+  if (id <= 0 || !(await dnr.getSessionRules()).some(rule => rule.id === id)) return;
+  await dnr.updateSessionRules({ removeRuleIds: [id] });
+  const settings = await getSettings();
+  if (!await needsBridge(settings)) await syncFrames(settings);
+  const tab = await chrome.tabs.get(id).catch(() => null);
+  if (tab) await updateBadge(id, tab.url, settings);
+}
+
+async function applyFrame(tab, documentId) {
+  const settings = await getSettings();
+  const pin = (await dnr.getSessionRules()).find(r => r.id === tab.id);
+  const enabled = pin ? pin.action.type === "modifyHeaders" : enabledFor(settings, hostFromUrl(tab.url));
+  if (!enabled) return;
+  await chrome.scripting.executeScript({
+    target: { tabId: tab.id, documentIds: [documentId] }, world: "MAIN",
+    injectImmediately: true, files: ["gpc.js"],
+  }).catch(() => {}); // The frame may already have navigated.
+}
+
+async function pruneHistory(force = false) {
+  const settings = await getSettings();
+  const now = Date.now();
+  if (!settings.retentionDays || (!force && now - lastPrune < 3600000)) return;
+  const cutoff = now - settings.retentionDays * 86400000;
+  const stored = await chrome.storage.local.get(null);
+  const protectedKeys = new Set(settings.disabledHosts.map(domainStorageKey));
+  const keys = Object.keys(stored).filter(key => key.startsWith(DOMAIN_KEY_PREFIX));
+  const remove = [];
+  const updates = {};
+  for (const key of keys) {
+    if (stored[key][0] >= cutoff) continue;
+    if (!protectedKeys.has(key)) remove.push(key);
+    else if (stored[key][0] || stored[key][1]) updates[key] = [0, 0];
+  }
+  if (remove.length) {
+    await chrome.storage.local.remove(remove);
+    updates[DOMAIN_COUNT_KEY] = keys.length - remove.length;
+  }
+  if (Object.keys(updates).length) await chrome.storage.local.set(updates);
+  lastPrune = now;
 }
 
 function normalizeHostEntries(entries) {
@@ -278,32 +408,27 @@ function normalizeHostEntries(entries) {
 function recordHosts(entries) {
   const normalized = normalizeHostEntries(entries);
   if (!normalized.length) return Promise.resolve(0);
-  return enqueueMutation(() => recordHostsNow(normalized));
+  return enqueueMutation(async () => (await getSettings()).recordResources ? recordHostsNow(normalized) : 0);
 }
 
 async function handleNavigation(tabId, url, incognito) {
-  if (!incognito) {
+  await pruneHistory();
+  if (!incognito && (await getSettings()).recordPages) {
     const normalized = normalizeHostEntries([
       { host: hostFromUrl(url), flags: TOP_LEVEL },
     ]);
     if (normalized.length) {
-      await recordHostsNow(normalized, { loadSettings: true });
+      await recordHostsNow(normalized);
     }
   }
-  await updateBadge(tabId, url, settingsCache || await getSettings());
+  await updateBadge(tabId, url, await getSettings(), (await dnr.getSessionRules()).some(r => r.id === tabId));
 }
 
-async function recordHostsNow(normalized, { loadSettings = false } = {}) {
+async function recordHostsNow(normalized) {
   const keys = [...new Set(normalized.map(
     ({ host }) => `${DOMAIN_KEY_PREFIX}${host}`,
   ))];
-  const requestedKeys = [...keys, DOMAIN_COUNT_KEY];
-  if (loadSettings && !settingsCache) requestedKeys.push(SETTINGS_KEY);
-  const stored = await chrome.storage.local.get(requestedKeys);
-  if (loadSettings && !settingsCache) {
-    settingsCache = normalizeSettings(stored[SETTINGS_KEY] || DEFAULT_SETTINGS);
-  }
-
+  const stored = await chrome.storage.local.get([...keys, DOMAIN_COUNT_KEY]);
   let domainCount = Number.isInteger(stored[DOMAIN_COUNT_KEY])
     ? Math.max(0, stored[DOMAIN_COUNT_KEY])
     : 0;
@@ -407,9 +532,10 @@ async function importDataNow(imported) {
   try {
     await chrome.storage.local.set(updates);
     settingsCache = imported.settings;
-    await reconcile(imported.settings);
+    await reconcileSignals(imported.settings, previousSettings);
     const obsolete = previousKeys.filter((key) => !nextKeySet.has(key));
     if (obsolete.length) await chrome.storage.local.remove(obsolete);
+    await pruneHistory(true);
     await refreshBadges(imported.settings);
     return { imported: nextKeys.length };
   } catch (error) {
@@ -422,7 +548,7 @@ async function importDataNow(imported) {
     for (const key of previousKeys) restore[key] = previous[key];
     await chrome.storage.local.set(restore);
     settingsCache = previousSettings;
-    await reconcile(previousSettings);
+    await reconcileSignals(previousSettings, imported.settings);
     throw error;
   }
 }
@@ -431,12 +557,13 @@ async function refreshBadges(settingsValue) {
   const tabs = await chrome.tabs.query({
     url: ["http://*/*", "https://*/*"],
   });
+  const pending = new Set((await dnr.getSessionRules()).map(r => r.id));
   await Promise.allSettled(
-    tabs.map((tab) => updateBadge(tab.id, tab.url, settingsValue)),
+    tabs.map(tab => updateBadge(tab.id, tab.url, settingsValue, pending.has(tab.id))),
   );
 }
 
-async function updateBadge(tabId, url, settingsValue) {
+async function updateBadge(tabId, url, settingsValue, pending = false) {
   if (!Number.isInteger(tabId)) return;
   const [settings, hostAccess] = await Promise.all([
     settingsValue || getSettings(),
@@ -451,7 +578,7 @@ async function updateBadge(tabId, url, settingsValue) {
   );
 
   await Promise.all([
-    chrome.action.setBadgeText({ tabId, text: active ? "1" : "" }),
+    chrome.action.setBadgeText({ tabId, text: pending ? "↻" : active ? "1" : "" }),
     chrome.action.setTitle({
       tabId,
       title: active

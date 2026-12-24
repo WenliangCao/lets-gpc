@@ -7,7 +7,9 @@ export const MAX_DOMAINS = 5_000;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
-  blockTopics: true,
+  recordPages: false,
+  recordResources: false,
+  retentionDays: 0,
   theme: "system",
   disabledHosts: Object.freeze([]),
 });
@@ -93,9 +95,9 @@ export function normalizeSettings(value = {}) {
     enabled: typeof source.enabled === "boolean"
       ? source.enabled
       : DEFAULT_SETTINGS.enabled,
-    blockTopics: typeof source.blockTopics === "boolean"
-      ? source.blockTopics
-      : DEFAULT_SETTINGS.blockTopics,
+    recordPages: source.recordPages === true,
+    recordResources: source.recordResources === true,
+    retentionDays: [7, 30, 90].includes(source.retentionDays) ? source.retentionDays : 0,
     theme: VALID_THEMES.has(source.theme)
       ? source.theme
       : DEFAULT_SETTINGS.theme,
@@ -157,7 +159,8 @@ export function buildContentScript(settingsValue) {
     id: GPC_SCRIPT_ID,
     js: ["gpc.js"],
     matches: [...HTTP_MATCHES],
-    allFrames: false,
+    allFrames: !settings.disabledHosts?.length,
+    matchOriginAsFallback: true,
     excludeMatches: (settings.disabledHosts || []).map(hostToMatchPattern),
     persistAcrossSessions: true,
     runAt: "document_start",
@@ -195,13 +198,13 @@ export function classifyGpcSupport({ ok, contentType, data }) {
 }
 
 export function normalizeImportPayload(payload) {
-  if (!payload || payload.format !== "lets-gpc" || payload.version !== 1) {
+  if (!payload || payload.format !== "lets-gpc" || ![1, 2].includes(payload.version)) {
     throw new TypeError("Unsupported backup format");
   }
   if (!Array.isArray(payload.domains) || payload.domains.length > MAX_DOMAINS) {
     throw new TypeError("Invalid domain list");
   }
-  const settings = validateImportedSettings(payload.settings);
+  const settings = validateImportedSettings(payload.settings, payload.version);
 
   const byHost = new Map();
   for (const entry of payload.domains) {
@@ -269,19 +272,27 @@ function hasHostOrParent(host, hosts) {
   return false;
 }
 
-function validateImportedSettings(value) {
+function validateImportedSettings(value, version) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("Invalid settings");
   }
   if (
     typeof value.enabled !== "boolean"
-    || typeof value.blockTopics !== "boolean"
+    || (version === 1 ? typeof value.blockTopics !== "boolean" : (
+      typeof value.recordPages !== "boolean"
+      || typeof value.recordResources !== "boolean"
+      || ![0, 7, 30, 90].includes(value.retentionDays)
+    ))
     || !VALID_THEMES.has(value.theme)
     || !Array.isArray(value.disabledHosts)
     || value.disabledHosts.length > MAX_DOMAINS
     || value.disabledHosts.some((host) => !normalizeHost(host))
   ) {
     throw new TypeError("Invalid settings");
+  }
+  if (version === 1) {
+    const { enabled, theme, disabledHosts } = value;
+    return normalizeSettings({ enabled, theme, disabledHosts });
   }
   return normalizeSettings(value);
 }
@@ -299,4 +310,19 @@ function validRfc3339(value) {
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   return day >= 1 && day <= days[month - 1];
+}
+
+// A higher priority allow skips only our own header modification. Never remove
+// a signal supplied by Chrome or by another extension.
+export function documentRule(tabId, enabled) {
+  const { action } = buildGpcRule(DEFAULT_SETTINGS);
+  return {
+    id: tabId,
+    priority: 2,
+    action: enabled ? action : { type: "allow" },
+    condition: {
+      tabIds: [tabId],
+      resourceTypes: RESOURCE_TYPES.filter(type => type !== "main_frame"),
+    },
+  };
 }

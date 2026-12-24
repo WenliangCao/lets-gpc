@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title data-i18n="optionsTitle">Let's GPC Settings</title>
+    <title data-i18n="optionsTitle"></title>
     <link rel="stylesheet" href="base.css">
     <link rel="stylesheet" href="options.css">
   </head>
@@ -21,55 +21,64 @@
         <div class="setting">
           <div>
             <h2>Global Privacy Control</h2>
-            <p data-i18n="gpcDescription">Adds Sec-GPC: 1 to HTTP(S) requests and exposes a read-only JavaScript property on top-level pages.</p>
+            <p data-i18n="gpcDescription"></p>
           </div>
-          <label class="switch" aria-label="Enable Global Privacy Control" data-i18n-aria-label="enableGlobalPrivacyControl">
+          <label class="switch" data-i18n-aria-label="enableGlobalPrivacyControl">
             <input id="global-toggle" type="checkbox">
             <span></span>
           </label>
         </div>
-        <div class="setting">
-          <div>
-            <h2 data-i18n="blockTopicsTitle">Block Chrome Topics</h2>
-            <p id="topics-detail" data-i18n="topicsOptionDescription">Disables the browser Topics API directly without modifying a site's Permissions-Policy.</p>
-          </div>
-          <label class="switch" aria-label="Block Chrome Topics" data-i18n-aria-label="blockChromeTopics">
-            <input id="topics-toggle" type="checkbox">
-            <span></span>
-          </label>
-        </div>
+        <label class="setting">
+          <span data-i18n="recordPages"></span>
+          <span class="switch"><input id="pages" type="checkbox"><span></span></span>
+        </label>
+        <label class="setting">
+          <span data-i18n="recordResources"></span>
+          <span class="switch"><input id="resources" type="checkbox"><span></span></span>
+        </label>
+        <label class="setting">
+          <span data-i18n="retention"></span>
+          <select id="days">
+            <option value="0" data-i18n="keep"></option>
+            <option value="7" data-i18n="week"></option>
+            <option value="30" data-i18n="month"></option>
+            <option value="90" data-i18n="quarter"></option>
+          </select>
+        </label>
+        <p class="muted" data-i18n="historyHelp"></p>
+        <button id="reload-all" class="button" hidden></button>
       </section>
 
       <section class="panel domains-panel">
         <div class="section-title">
           <div>
-            <h2 data-i18n="domainList">Domain list</h2>
-            <p><span id="domain-count">0</span> <span data-i18n="domainRecordsDescription">local records. Disabling a domain stops GPC for that domain and its subdomains when visited as a top-level site.</span></p>
+            <h2 data-i18n="domainList"></h2>
+            <p><span id="domain-count">0</span> <span data-i18n="domainRecordsDescription"></span></p>
           </div>
           <div class="actions">
-            <button id="export" class="button" type="button" data-i18n="exportButton">Export</button>
-            <button id="import" class="button" type="button" data-i18n="importButton">Import</button>
-            <button id="clear" class="button danger" type="button" data-i18n="clearButton">Clear</button>
+            <button id="export" class="button" type="button" data-i18n="exportButton"></button>
+            <button id="import" class="button" type="button" data-i18n="importButton"></button>
+            <button id="clear" class="button danger" type="button" data-i18n="clearButton"></button>
             <input id="import-file" type="file" accept="application/json,.json" hidden>
           </div>
         </div>
 
         <label class="search">
-          <span data-i18n="searchDomains">Search domains</span>
+          <span data-i18n="searchDomains"></span>
           <input id="search" type="search" placeholder="example.com" autocomplete="off">
         </label>
 
         <div class="domain-head" aria-hidden="true">
-          <span data-i18n="domainColumn">Domain</span>
-          <span data-i18n="lastSeenColumn">Last seen</span>
-          <span data-i18n="sendGpcColumn">Send GPC</span>
+          <span data-i18n="domainColumn"></span>
+          <span data-i18n="lastSeenColumn"></span>
+          <span data-i18n="sendGpcColumn"></span>
           <span></span>
         </div>
         <div id="domain-list" class="domain-list"></div>
-        <p id="empty" class="empty muted" data-i18n="noDomains">No domains recorded yet.</p>
+        <p id="empty" class="empty muted" data-i18n="noDomains"></p>
       </section>
 
-      <p class="privacy-link"><a href="https://wenliangcao.github.io/lets-gpc/" target="_blank" rel="noreferrer" data-i18n="privacyPolicy">Privacy policy</a></p>
+      <p class="privacy-link"><a href="https://wenliangcao.github.io/lets-gpc/" target="_blank" rel="noreferrer" data-i18n="privacyPolicy"></a></p>
 
       <p id="notice" class="notice" role="status" hidden></p>
       <p id="error" class="notice error" role="alert" hidden></p>
